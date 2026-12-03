@@ -1,60 +1,105 @@
-// The One-Line Laugh-Off
-// Writes a single one-line joke to /output/entry.txt.
-// Deterministic: no clock, no network, no randomness, no environment reads.
-// Only mkdir/write inside /output — never chmod/chown /output itself
-// (chmod touches only the file this program created inside /output).
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+// The One-Line Laugh-Off: a one-line joke entry.
+//
+// What this program does:
+//   1. builds the joke from two plain string parts
+//   2. checks it is a valid entry (see validateEntry)
+//   3. writes it to entry.txt inside the output dir
+//
+// It uses only Node built-ins, never touches the network,
+// and produces the same bytes on every run.
+
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-// The entry: hiring a trainer for motivation, ending up paying to
-// disappoint a stranger professionally. One line, one joke, no setup,
-// no explained punchline. Revision: "someone" -> "a stranger" —
-// a stranger is concrete where "someone" is generic, and it sharpens
-// the absurdity: you pay a person you don't even know to be
-// disappointed in you.
-const LINE =
-  "I hired a personal trainer to motivate me — now I pay $200 a month to disappoint a stranger professionally.";
+// ---- constants -------------------------------------------
 
-function isValidLine(line: string): boolean {
-  const chars = [...line].length; // code points, not UTF-16 units
-  // Reject any control character (tab, CR, etc.) — the entry must be one
-  // clean printable line; a stray tab would survive the newline checks.
-  const hasControl = [...line].some((ch) => ch.codePointAt(0)! < 0x20);
-  return (
-    chars >= 1 &&
-    chars <= 200 &&
-    !hasControl &&
-    line.trim().length > 0 &&
-    line.trim() === line &&
-    !line.includes("\n") &&
-    !line.includes("\r")
-  );
+// The em dash is built from its code point (U+2014) so the
+// source stays plain ASCII and survives any editor.
+const EM_DASH = String.fromCharCode(8212);
+const NEWLINE = String.fromCharCode(10);
+
+const SETUP = "I hired a personal trainer to motivate me";
+const TURN = "now I pay $200 a month";
+const PUNCH = "to disappoint a stranger professionally.";
+const JOKE = [SETUP, EM_DASH, TURN, PUNCH].join(" ");
+
+const MIN_CHARS = 1;
+const MAX_CHARS = 200;
+const FIRST_PRINTABLE = 32;
+const DELETE_CODE = 127;
+
+const DEFAULT_OUTPUT_DIR = "/output";
+const OUTPUT_FILE = "entry.txt";
+
+// ---- validation ------------------------------------------
+
+// Length is counted in code points, not UTF-16 units, so a
+// character outside the basic plane still counts as one.
+function countChars(text: string): number {
+  return Array.from(text).length;
 }
 
-if (!isValidLine(LINE)) {
-  throw new Error(`entry is invalid: ${JSON.stringify(LINE)}`);
+// True when the text holds a line break, tab or any other
+// control character. Such a line is not a clean single line.
+function hasControlChar(text: string): boolean {
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < FIRST_PRINTABLE || code === DELETE_CODE) {
+      return true;
+    }
+  }
+  return false;
 }
 
-const outputDir = process.env.OUTPUT_DIR ?? "/output";
-const outputFile = join(outputDir, "entry.txt");
-mkdirSync(outputDir, { recursive: true });
-writeFileSync(outputFile, LINE + "\n", { encoding: "utf8", mode: 0o644 });
-// The grader reads /output as another user, and the process umask may
-// narrow the write mode, so set the file itself world-readable. This
-// chmod touches only the file we created inside /output, never /output.
-chmodSync(outputFile, 0o644);
+// Returns the entry unchanged when it is valid; throws with
+// a plain reason otherwise. Rules: non-empty, a single line,
+// no padding at either end, and at most 200 characters.
+function validateEntry(text: string): string {
+  const size = countChars(text);
+  if (size < MIN_CHARS || text.trim().length === 0) {
+    throw new Error("entry is empty");
+  }
+  if (text.includes(NEWLINE) || hasControlChar(text)) {
+    throw new Error("entry must be one single line");
+  }
+  if (text !== text.trim()) {
+    throw new Error("entry has stray space at an end");
+  }
+  if (size > MAX_CHARS) {
+    const detail = size + " > " + MAX_CHARS;
+    throw new Error("entry is too long: " + detail);
+  }
+  return text;
+}
 
-// Round-trip check: what landed on disk must be exactly the valid line,
-// byte for byte, with no extra content.
-const written = readFileSync(outputFile, "utf8");
-const expectedBytes = Buffer.byteLength(LINE + "\n", "utf8");
-if (
-  written !== LINE + "\n" ||
-  !isValidLine(LINE) ||
-  statSync(outputFile).size !== expectedBytes
-) {
-  throw new Error("entry.txt on disk does not match the valid entry line");
+// ---- output location -------------------------------------
+
+// The contest runner expects /output. OUTPUT_DIR is only an
+// override for local testing; blank values are ignored.
+function resolveOutputDir(): string {
+  const override = (process.env.OUTPUT_DIR ?? "").trim();
+  if (override.length > 0) {
+    return override;
+  }
+  return DEFAULT_OUTPUT_DIR;
 }
-if ((statSync(outputFile).mode & 0o777) !== 0o644) {
-  throw new Error("entry.txt is not mode 0644");
+
+// ---- main ------------------------------------------------
+
+// Only two file system calls: make the dir if it is missing,
+// then write the file. Permissions and ownership of the
+// output dir are left exactly as the runner set them.
+async function main(): Promise<void> {
+  const entry = validateEntry(JOKE);
+  const outputDir = resolveOutputDir();
+  const target = join(outputDir, OUTPUT_FILE);
+  await mkdir(outputDir, { recursive: true });
+  await writeFile(target, entry, { encoding: "utf8" });
+  console.log("wrote " + countChars(entry) + " chars to " + target);
 }
+
+main().catch((error: unknown) => {
+  const reason = error instanceof Error ? error.message : String(error);
+  console.error("failed: " + reason);
+  process.exitCode = 1;
+});
